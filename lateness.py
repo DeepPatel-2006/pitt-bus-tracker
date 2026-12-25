@@ -69,7 +69,21 @@ arrivals = (
 
 arrivals["late_min"] = (arrivals["bus_secs"] - arrivals["sched_secs"]) / 60
 
+clean = arrivals[arrivals["late_min"].abs() <= 30].copy()
+
+clean = clean.sort_values(["trip_id", "stop_sequence"])
+clean["prev_late"] = clean.groupby("trip_id")["late_min"].shift(1)
+
+test = clean.dropna(subset= ["prev_late"])
+error_guess = (test["late_min"] - test["prev_late"]).abs()
+error_on_time = test["late_min"].abs()
+
 
 print(len(at_stop), "sightings at a stop")
 print(len(arrivals), "arrivals (one per trip per stop)")
 print(arrivals["late_min"].describe())
+
+
+print(len(test), "predictions tested")
+print(f"Guess = previous stop's lateness: off by {error_guess.mean():.2f} min on average")
+print(f"Guess = always on time:           off by {error_on_time.mean():.2f} min on average")
