@@ -5,3 +5,6 @@ snapshot_*.json
 __pycache__/
 gtfs/
 /data/
+api_package/
+api_function.zip
+api_function.zip
