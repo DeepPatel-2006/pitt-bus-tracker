@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pitt Bus Tracker</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+  <style>
+    html, body { height: 100%; margin: 0; font-family: system-ui, sans-serif; }
+    #map { height: 100%; }
+
+    /* A bus: a small coloured label showing its route number. */
+    .bus-icon {
+      box-sizing: border-box;
+      border: 2px solid #fff;
+      border-radius: 9px;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
+      color: #fff;
+      font-size: 11px;
+      font-weight: bold;
+      line-height: 16px;
+      text-align: center;
+    }
+
+    /* The route picker floats over the top-right corner of the map. */
+    #route-picker {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      z-index: 1000;              /* above the map */
+      max-width: 60vw;
+      padding: 6px 8px;
+      font-size: 14px;
+      border: 1px solid #888;
+      border-radius: 4px;
+      background: #fff;
+    }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+
+  <select id="route-picker" aria-label="Route to show">
+    <option value="">No route lines</option>
+    <option value="*">All routes</option>
+  </select>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+  <script>
+    // -----------------------------------------------------------------------
+    // B1: the base map
+    // -----------------------------------------------------------------------
+
+    // Create the map, centred on downtown Pittsburgh.
+    const map = L.map("map").setView([40.4406, -79.9959], 12);
+
+    // Add the street map background from OpenStreetMap.
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19,
+      attribution: "&copy; OpenStreetMap contributors",
+    }).addTo(map);
+
+    const canvas = L.canvas();      // draws many shapes as one picture, for speed
+
+    // -----------------------------------------------------------------------
+    // B3: route lines
+    // -----------------------------------------------------------------------
+
+    const DEFAULT_ROUTE_COLOR = "#c0392b";
+    const routePicker = document.getElementById("route-picker");
+    const routesLayer = L.layerGroup().addTo(map);
+
+    let routes = [];        // from routes.json: id, short_name, long_name, color
+    let shapes = {};        // from shapes.json: route id -> list of lines
+
+    // A route's colour, as a CSS colour. GTFS stores it as six hex digits
+    // with no "#"; anything else falls back to the default.
+    function routeColor(route) {
+      if (route && /^[0-9a-fA-F]{6}$/.test(route.color || "")) {
+        return "#" + route.color;
+      }
+      return DEFAULT_ROUTE_COLOR;
+    }
+
+    // Draw one route's lines. Returns the lines drawn.
+    function drawRoute(route) {
+      const drawn = [];
+      for (const line of shapes[route.id] || []) {
+        drawn.push(
+          L.polyline(line, {
+            renderer: canvas,
+            color: routeColor(route),
+            weight: 4,
+            opacity: 0.8,
+          }).addTo(routesLayer)
+        );
+      }
+      return drawn;
+    }
+
+    // Redraw the route lines to match the picker.
+    function showSelectedRoutes() {
+      routesLayer.clearLayers();
+      const choice = routePicker.value;
+
+      if (choice === "") {
+        return;                                 // no route lines
+      }
+      if (choice === "*") {
+        routes.forEach(drawRoute);              // every route
+        return;
+      }
+      const route = routes.find((r) => r.id === choice);
+      const drawn = drawRoute(route);
+      if (drawn.length > 0) {
+        // Move the map so the whole route is in view.
+        map.fitBounds(L.featureGroup(drawn).getBounds(), { padding: [20, 20] });
+      }
+    }
+    routePicker.addEventListener("change", showSelectedRoutes);
+
+    // Load both files, then fill the picker.
+    Promise.all([
+      fetch("data/routes.json").then((response) => response.json()),
+      fetch("data/shapes.json").then((response) => response.json()),
+    ]).then(([loadedRoutes, loadedShapes]) => {
+      shapes = loadedShapes;
+      // Sort the way a rider expects: 1, 2, 28X, 61A, 61B, not 1, 11, 12.
+      routes = loadedRoutes.sort((a, b) =>
+        a.short_name.localeCompare(b.short_name, undefined, { numeric: true })
+      );
+      for (const route of routes) {
+        const option = document.createElement("option");
+        option.value = route.id;
+        option.textContent = route.short_name + " \u2013 " + route.long_name;
+        routePicker.appendChild(option);
+      }
+    });
+
+    // -----------------------------------------------------------------------
+    // C3: live buses
+    // -----------------------------------------------------------------------
+
+    const API_URL = "https://xibmda7kt2sq2mmptzymlsn2m40taaol.lambda-url.us-east-2.on.aws";
+    const REFRESH_MS = 30000;               // ask for new positions every 30 s
+    const busesLayer = L.layerGroup().addTo(map);
+    const busMarkers = new Map();           // vehicle id -> its marker on the map
+
+    // The small coloured label drawn for a bus on a given route.
+    function busIcon(routeId) {
+      const label = document.createElement("div");
+      label.textContent = routeId;
+      label.style.background = routeColor(routes.find((r) => r.id === routeId));
+      return L.divIcon({
+        className: "bus-icon",
+        html: label,
+        iconSize: [34, 20],
+      });
+    }
+
+    // The text shown when a bus is tapped.
+    function busPopup(bus) {
+      const secondsAgo = Math.max(0, Math.round(Date.now() / 1000 - bus.reported_at));
+      const text = document.createElement("div");
+      text.textContent =
+        "Route " + bus.route_id + ", bus " + bus.vehicle_id +
+        ", reported " + secondsAgo + " s ago";
+      return text;
+    }
+
+    // Fetch the latest positions and move every marker to match.
+    function refreshBuses() {
+      fetch(API_URL + "/buses")
+        .then((response) => response.json())
+        .then((latest) => {
+          const seen = new Set();
+          for (const bus of latest.buses) {
+            seen.add(bus.vehicle_id);
+            let marker = busMarkers.get(bus.vehicle_id);
+            if (!marker) {
+              // A bus we have not drawn yet.
+              marker = L.marker([bus.lat, bus.lon]).addTo(busesLayer);
+              busMarkers.set(bus.vehicle_id, marker);
+            }
+            marker.setLatLng([bus.lat, bus.lon]);
+            marker.setIcon(busIcon(bus.route_id));
+            marker.bindPopup(() => busPopup(bus));
+          }
+          // Remove buses that are no longer in the feed.
+          for (const [vehicleId, marker] of busMarkers) {
+            if (!seen.has(vehicleId)) {
+              busesLayer.removeLayer(marker);
+              busMarkers.delete(vehicleId);
+            }
+          }
+        })
+        .catch((error) => console.error("Could not load buses:", error));
+    }
+
+    refreshBuses();
+    setInterval(refreshBuses, REFRESH_MS);
+
+    // -----------------------------------------------------------------------
+    // B2: stops
+    // -----------------------------------------------------------------------
+
+    // Stops are shown only when zoomed in, so the map is not buried in dots.
+    const STOPS_MIN_ZOOM = 15;
+    const stopsLayer = L.layerGroup();
+
+    fetch("data/stops.json")
+      .then((response) => response.json())
+      .then((stops) => {
+        for (const stop of stops) {
+          // Build the label as plain text, never as HTML.
+          const label = document.createElement("div");
+          label.textContent = stop.name;
+
+          L.circleMarker([stop.lat, stop.lon], {
+            renderer: canvas,
+            radius: 5,
+            color: "#1f4e79",
+            weight: 1,
+            fillColor: "#ffffff",
+            fillOpacity: 1,
+          }).bindPopup(label).addTo(stopsLayer);
+        }
+        showOrHideStops();
+      });
+
+    function showOrHideStops() {
+      if (map.getZoom() >= STOPS_MIN_ZOOM) {
+        stopsLayer.addTo(map);
+      } else {
+        stopsLayer.remove();
+      }
+    }
+    map.on("zoomend", showOrHideStops);
+  </script>
+</body>
+</html>
