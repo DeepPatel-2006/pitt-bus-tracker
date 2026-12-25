@@ -1,12 +1,14 @@
 """Turn PRT's GTFS timetable files into small files for the web page."""
 
 from pathlib import Path
-
+import sqlite3
 import pandas as pd
 import json
 
 GTFS_FOLDER = "gtfs"
 OUTPUT_FOLDER = "web/data"
+KEEP_EVERY = 5                      # keep every 5th point of each route line
+DB_PATH = "data/schedule.db"        # timetable database, uploaded to S3 later
 
 
 def build_stops(gtfs_folder, output_folder):
@@ -90,7 +92,64 @@ def build_shapes(gtfs_folder, output_folder, chosen, keep_every):
 
     return points_before, len(points)
 
+
+
+
+
+def build_schedule_db(gtfs_folder, db_path):
+    """Write schedule.db: the timetable as a SQLite database with indexes.
+
+    Returns (number of stop-time rows, number of trips).
+    """
+    gtfs = Path(gtfs_folder)
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(db_path).unlink(missing_ok=True)       # start from an empty file
+    db = sqlite3.connect(db_path)
+
+    # When each trip is due at each stop. Times are stored as seconds since
+    # midnight so they can be compared and sorted as numbers.
+    stop_times = pd.read_csv(
+        gtfs / "stop_times.txt",
+        usecols=["trip_id", "arrival_time", "stop_id", "stop_sequence"],
+        dtype={"trip_id": str, "stop_id": str},
+    )
+    parts = stop_times["arrival_time"].str.split(":", expand=True).astype(int)
+    stop_times["arrival_secs"] = parts[0] * 3600 + parts[1] * 60 + parts[2]
+    stop_times = stop_times.drop(columns="arrival_time")
+    stop_times.to_sql("stop_times", db, index=False)
+
+    # Which route, direction and service each trip belongs to.
+    trips = pd.read_csv(
+        gtfs / "trips.txt",
+        usecols=["trip_id", "route_id", "service_id", "direction_id", "trip_headsign"],
+        dtype={"trip_id": str, "route_id": str, "service_id": str},
+    )
+    trips.to_sql("trips", db, index=False)
+
+    # Which services run on which days.
+    calendar = pd.read_csv(gtfs / "calendar.txt", dtype=str)
+    calendar.to_sql("calendar", db, index=False)
+    calendar_dates = pd.read_csv(gtfs / "calendar_dates.txt", dtype=str)
+    calendar_dates.to_sql("calendar_dates", db, index=False)
+
+    # Indexes: these are what make lookups fast.
+    db.execute("CREATE INDEX by_stop ON stop_times (stop_id, arrival_secs)")
+    db.execute("CREATE INDEX by_trip ON stop_times (trip_id, stop_sequence)")
+    db.execute("CREATE INDEX trips_by_id ON trips (trip_id)")
+    db.commit()
+    db.close()
+
+    return len(stop_times), len(trips)
+
+
+
+
+
+
+
 def main():
+    Path(OUTPUT_FOLDER).mkdir(parents=True, exist_ok=True)
+
     count = build_stops(GTFS_FOLDER, OUTPUT_FOLDER)
     print(count, "stops written")
 
@@ -99,8 +158,14 @@ def main():
 
     chosen = choose_shapes(GTFS_FOLDER)
     print(len(chosen), "shapes chosen")
-    before, after = build_shapes(GTFS_FOLDER, OUTPUT_FOLDER, chosen, 5)
+
+    before, after = build_shapes(GTFS_FOLDER, OUTPUT_FOLDER, chosen, KEEP_EVERY)
     print(f"{before} route points thinned to {after}")
+
+    rows, trips = build_schedule_db(GTFS_FOLDER, DB_PATH)
+    print(f"schedule.db written: {rows} stop times, {trips} trips")
+
+
 
 if __name__ == "__main__":
     main()
