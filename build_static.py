@@ -1,0 +1,106 @@
+"""Turn PRT's GTFS timetable files into small files for the web page."""
+
+from pathlib import Path
+
+import pandas as pd
+import json
+
+GTFS_FOLDER = "gtfs"
+OUTPUT_FOLDER = "web/data"
+
+
+def build_stops(gtfs_folder, output_folder):
+    stops = pd.read_csv(Path(gtfs_folder)/"stops.txt", usecols = ["stop_id", "stop_name", "stop_lat", "stop_lon"], dtype={"stop_id": str})
+
+
+    stops = stops.rename(columns = 
+                         {
+                            "stop_id": "id",
+                            "stop_name": "name",
+                            "stop_lat": "lat",
+                            "stop_lon": "lon",
+                         })
+    stops.to_json(Path(output_folder)/"stops.json", orient = "records")
+    return len(stops)
+
+
+
+
+
+
+
+def build_routes(gtfs_folder, output_folder):
+    routes = pd.read_csv(Path(gtfs_folder)/"routes.txt", usecols = ["route_id", "route_short_name", "route_long_name", "route_color"], dtype = {"route_id": str, "route_short_name": str, "route_color": str})
+
+    routes = routes.rename(columns = {
+        "route_id": "id",
+        "route_short_name": "short_name",
+        "route_long_name": "long_name",
+        "route_color": "color"
+    })
+
+    routes.to_json(Path(output_folder)/"routes.json", orient = "records")
+    return len(routes)
+
+
+def choose_shapes(gtfs_folder):
+    trips = pd.read_csv( Path(gtfs_folder) / "trips.txt", usecols=["route_id", "direction_id", "shape_id"], dtype={"route_id": str, "shape_id": str},)
+
+    counts = (
+        trips.groupby(["route_id", "direction_id", "shape_id"]).size().reset_index(name = "trips")
+    
+    )
+
+    most_trips = counts.sort_values("trips", ascending = False).drop_duplicates(["route_id", "direction_id"]).sort_values(["route_id", "direction_id"])
+    return most_trips
+
+
+
+
+def build_shapes(gtfs_folder, output_folder, chosen, keep_every):
+    """Write shapes.json: for each route, the lines to draw on the map."""
+    points = pd.read_csv(
+        Path(gtfs_folder) / "shapes.txt",
+        usecols=["shape_id", "shape_pt_lat", "shape_pt_lon", "shape_pt_sequence"],
+        dtype={"shape_id": str},
+    )
+
+    # Keep only the shapes we chose, with each shape's points in order.
+    points = points[points["shape_id"].isin(chosen["shape_id"])]
+    points = points.sort_values(["shape_id", "shape_pt_sequence"])
+    points_before = len(points)
+
+    # Thin: keep every Nth point of each shape, and always its last point.
+    position = points.groupby("shape_id").cumcount()
+    last_position = points.groupby("shape_id")["shape_id"].transform("size") - 1
+    points = points[(position % keep_every == 0) | (position == last_position)]
+
+    # Five decimal places is about one metre.
+    points = points.round({"shape_pt_lat": 5, "shape_pt_lon": 5})
+
+    # Attach each shape's route, then build {route: [line, line]}.
+    points = points.merge(chosen[["route_id", "shape_id"]], on="shape_id")
+    lines_by_route = {}
+    for (route_id, shape_id), line in points.groupby(["route_id", "shape_id"], sort=False):
+        coordinates = line[["shape_pt_lat", "shape_pt_lon"]].values.tolist()
+        lines_by_route.setdefault(route_id, []).append(coordinates)
+
+    with open(Path(output_folder) / "shapes.json", "w") as f:
+        json.dump(lines_by_route, f, separators=(",", ":"))
+
+    return points_before, len(points)
+
+def main():
+    count = build_stops(GTFS_FOLDER, OUTPUT_FOLDER)
+    print(count, "stops written")
+
+    count = build_routes(GTFS_FOLDER, OUTPUT_FOLDER)
+    print(count, "routes written")
+
+    chosen = choose_shapes(GTFS_FOLDER)
+    print(len(chosen), "shapes chosen")
+    before, after = build_shapes(GTFS_FOLDER, OUTPUT_FOLDER, chosen, 5)
+    print(f"{before} route points thinned to {after}")
+
+if __name__ == "__main__":
+    main()
