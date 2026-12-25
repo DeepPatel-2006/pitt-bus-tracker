@@ -12,8 +12,8 @@
     /* A bus: a small coloured label showing its route number. */
     .bus-icon {
       box-sizing: border-box;
-      border: 2px solid #fff;
-      border-radius: 9px;
+      border: 3px solid #fff;         /* the border colour shows lateness */
+      border-radius: 10px;
       box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
       color: #fff;
       font-size: 11px;
@@ -21,6 +21,28 @@
       line-height: 16px;
       text-align: center;
     }
+
+    /* The key explaining the border colours, bottom-left. */
+    #legend {
+      position: absolute;
+      bottom: 24px;
+      left: 10px;
+      z-index: 1000;
+      padding: 6px 10px;
+      font-size: 13px;
+      border: 1px solid #888;
+      border-radius: 4px;
+      background: #fff;
+    }
+    #legend span {
+      display: inline-block;
+      width: 12px;
+      height: 12px;
+      margin: 0 4px 0 10px;
+      border-radius: 6px;
+      vertical-align: -1px;
+    }
+    #legend span:first-child { margin-left: 0; }
 
     /* The route picker floats over the top-right corner of the map. */
     #route-picker {
@@ -39,6 +61,13 @@
 </head>
 <body>
   <div id="map"></div>
+
+  <div id="legend">
+    <span style="background: #1a9641"></span>On time
+    <span style="background: #d7191c"></span>Late
+    <span style="background: #2b83ba"></span>Early
+    <span style="background: #999999"></span>Not known
+  </div>
 
   <select id="route-picker" aria-label="Route to show">
     <option value="">No route lines</option>
@@ -146,31 +175,89 @@
     const busesLayer = L.layerGroup().addTo(map);
     const busMarkers = new Map();           // vehicle id -> its marker on the map
 
-    // The small coloured label drawn for a bus on a given route.
-    function busIcon(routeId) {
+    // D5: what counts as on time on this page. A bus is on time if it is no
+    // more than 1 minute early and no more than 5 minutes late.
+    const EARLY_LIMIT_MIN = -1;
+    const LATE_LIMIT_MIN = 5;
+    const LATENESS_COLORS = {
+      onTime: "#1a9641",
+      late: "#d7191c",
+      early: "#2b83ba",
+      unknown: "#999999",
+    };
+
+    // Which of the four groups a bus is in.
+    function latenessGroup(bus) {
+      if (typeof bus.late_min !== "number") {
+        return "unknown";             // the tracker has not placed this bus yet
+      }
+      if (bus.late_min > LATE_LIMIT_MIN) {
+        return "late";
+      }
+      if (bus.late_min < EARLY_LIMIT_MIN) {
+        return "early";
+      }
+      return "onTime";
+    }
+
+    // Lateness in words, for example "3 min late" or "on time".
+    function latenessText(bus) {
+      if (typeof bus.late_min !== "number") {
+        return "lateness not known yet";
+      }
+      const minutes = Math.round(Math.abs(bus.late_min));
+      if (minutes === 0) {
+        return "on time";
+      }
+      return minutes + " min " + (bus.late_min > 0 ? "late" : "early");
+    }
+
+    // The small label drawn for a bus: its route number on the route's
+    // colour, with a border coloured by lateness.
+    function busIcon(bus) {
       const label = document.createElement("div");
-      label.textContent = routeId;
-      label.style.background = routeColor(routes.find((r) => r.id === routeId));
-      return L.divIcon({
+      label.textContent = bus.route_id;
+      label.style.background = routeColor(routes.find((r) => r.id === bus.route_id));
+      label.style.borderRadius = "7px";
+      const icon = L.divIcon({
         className: "bus-icon",
         html: label,
-        iconSize: [34, 20],
+        iconSize: [38, 22],
       });
+      icon.options.borderColor = LATENESS_COLORS[latenessGroup(bus)];
+      return icon;
     }
 
     // The text shown when a bus is tapped.
     function busPopup(bus) {
-      const secondsAgo = Math.max(0, Math.round(Date.now() / 1000 - bus.reported_at));
+      const now = Date.now() / 1000;
       const text = document.createElement("div");
-      text.textContent =
-        "Route " + bus.route_id + ", bus " + bus.vehicle_id +
-        ", reported " + secondsAgo + " s ago";
+
+      const title = document.createElement("strong");
+      title.textContent = "Route " + bus.route_id + ", bus " + bus.vehicle_id;
+      text.appendChild(title);
+
+      const status = document.createElement("div");
+      if (typeof bus.late_min === "number") {
+        const minutesAgo = Math.max(0, Math.round((now - bus.stop_reached_at) / 60));
+        status.textContent =
+          latenessText(bus) + " at " + bus.stop_name + " (" + minutesAgo + " min ago)";
+      } else {
+        status.textContent = latenessText(bus);
+      }
+      text.appendChild(status);
+
+      const age = document.createElement("div");
+      age.textContent =
+        "Position reported " + Math.max(0, Math.round(now - bus.reported_at)) + " s ago";
+      text.appendChild(age);
+
       return text;
     }
 
     // Fetch the latest positions and move every marker to match.
     function refreshBuses() {
-      fetch(API_URL + "/buses")
+      fetch(API_URL + "/buses", { cache: "no-store" })   // always ask for fresh data
         .then((response) => response.json())
         .then((latest) => {
           const seen = new Set();
@@ -183,8 +270,15 @@
               busMarkers.set(bus.vehicle_id, marker);
             }
             marker.setLatLng([bus.lat, bus.lon]);
-            marker.setIcon(busIcon(bus.route_id));
+            const icon = busIcon(bus);
+            marker.setIcon(icon);
+            // Colour the label's border by lateness.
+            marker.getElement().style.borderColor = icon.options.borderColor;
             marker.bindPopup(() => busPopup(bus));
+            if (marker.isPopupOpen()) {
+              // Keep an open popup's text current.
+              marker.setPopupContent(busPopup(bus));
+            }
           }
           // Remove buses that are no longer in the feed.
           for (const [vehicleId, marker] of busMarkers) {
