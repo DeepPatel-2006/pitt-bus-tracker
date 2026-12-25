@@ -4,3 +4,4 @@ function.zip
 snapshot_*.json
 __pycache__/
 gtfs/
+/data/
