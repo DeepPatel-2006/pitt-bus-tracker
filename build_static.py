@@ -1,66 +1,89 @@
-"""Turn PRT's GTFS timetable files into small files for the web page."""
+"""Turn PRT's GTFS timetable files into small files for the web page,
+and into a schedule database for the cloud functions."""
 
-from pathlib import Path
-import sqlite3
-import pandas as pd
 import json
+import sqlite3
+from pathlib import Path
+
+import pandas as pd
 
 GTFS_FOLDER = "gtfs"
-OUTPUT_FOLDER = "web/data"
-KEEP_EVERY = 5                      # keep every 5th point of each route line
+OUTPUT_FOLDER = "web/data"          # map files, served with the web page
 DB_PATH = "data/schedule.db"        # timetable database, uploaded to S3 later
+KEEP_EVERY = 5                      # keep every 5th point of each route line
 
+
+# ---------------------------------------------------------------------------
+# A1: map files
+# ---------------------------------------------------------------------------
 
 def build_stops(gtfs_folder, output_folder):
-    stops = pd.read_csv(Path(gtfs_folder)/"stops.txt", usecols = ["stop_id", "stop_name", "stop_lat", "stop_lon"], dtype={"stop_id": str})
-
-
-    stops = stops.rename(columns = 
-                         {
-                            "stop_id": "id",
-                            "stop_name": "name",
-                            "stop_lat": "lat",
-                            "stop_lon": "lon",
-                         })
-    stops.to_json(Path(output_folder)/"stops.json", orient = "records")
+    """Write stops.json: every stop's id, name and position."""
+    stops = pd.read_csv(
+        Path(gtfs_folder) / "stops.txt",
+        usecols=["stop_id", "stop_name", "stop_lat", "stop_lon"],
+        dtype={"stop_id": str},
+    )
+    stops = stops.rename(columns={
+        "stop_id": "id",
+        "stop_name": "name",
+        "stop_lat": "lat",
+        "stop_lon": "lon",
+    })
+    stops.to_json(Path(output_folder) / "stops.json", orient="records")
     return len(stops)
 
 
-
-
-
-
-
 def build_routes(gtfs_folder, output_folder):
-    routes = pd.read_csv(Path(gtfs_folder)/"routes.txt", usecols = ["route_id", "route_short_name", "route_long_name", "route_color"], dtype = {"route_id": str, "route_short_name": str, "route_color": str})
-
-    routes = routes.rename(columns = {
+    """Write routes.json: every route's id, names and colour."""
+    routes = pd.read_csv(
+        Path(gtfs_folder) / "routes.txt",
+        usecols=["route_id", "route_short_name", "route_long_name", "route_color"],
+        dtype={"route_id": str, "route_short_name": str, "route_color": str},
+    )
+    routes = routes.rename(columns={
         "route_id": "id",
         "route_short_name": "short_name",
         "route_long_name": "long_name",
-        "route_color": "color"
+        "route_color": "color",
     })
-
-    routes.to_json(Path(output_folder)/"routes.json", orient = "records")
+    routes.to_json(Path(output_folder) / "routes.json", orient="records")
     return len(routes)
 
 
 def choose_shapes(gtfs_folder):
-    trips = pd.read_csv( Path(gtfs_folder) / "trips.txt", usecols=["route_id", "direction_id", "shape_id"], dtype={"route_id": str, "shape_id": str},)
+    """Pick the most used path for each route in each direction.
 
-    counts = (
-        trips.groupby(["route_id", "direction_id", "shape_id"]).size().reset_index(name = "trips")
-    
+    Returns a table with route_id, direction_id, shape_id and trips (the
+    number of trips that follow that path).
+    """
+    trips = pd.read_csv(
+        Path(gtfs_folder) / "trips.txt",
+        usecols=["route_id", "direction_id", "shape_id"],
+        dtype={"route_id": str, "shape_id": str},
     )
 
-    most_trips = counts.sort_values("trips", ascending = False).drop_duplicates(["route_id", "direction_id"]).sort_values(["route_id", "direction_id"])
-    return most_trips
+    # Count how many trips use each shape.
+    counts = (
+        trips.groupby(["route_id", "direction_id", "shape_id"])
+             .size()
+             .reset_index(name="trips")
+    )
 
-
+    # Keep the shape with the most trips for each route and direction.
+    return (
+        counts.sort_values("trips", ascending=False)
+              .drop_duplicates(subset=["route_id", "direction_id"])
+              .sort_values(["route_id", "direction_id"])
+    )
 
 
 def build_shapes(gtfs_folder, output_folder, chosen, keep_every):
-    """Write shapes.json: for each route, the lines to draw on the map."""
+    """Write shapes.json: for each route, the lines to draw on the map.
+
+    The file maps route id to a list of lines; each line is a list of
+    [lat, lon] points. Returns (points before thinning, points after).
+    """
     points = pd.read_csv(
         Path(gtfs_folder) / "shapes.txt",
         usecols=["shape_id", "shape_pt_lat", "shape_pt_lon", "shape_pt_sequence"],
@@ -93,8 +116,9 @@ def build_shapes(gtfs_folder, output_folder, chosen, keep_every):
     return points_before, len(points)
 
 
-
-
+# ---------------------------------------------------------------------------
+# A2: schedule database
+# ---------------------------------------------------------------------------
 
 def build_schedule_db(gtfs_folder, db_path):
     """Write schedule.db: the timetable as a SQLite database with indexes.
@@ -126,6 +150,14 @@ def build_schedule_db(gtfs_folder, db_path):
     )
     trips.to_sql("trips", db, index=False)
 
+    # Where each stop is, and what it is called.
+    stops = pd.read_csv(
+        gtfs / "stops.txt",
+        usecols=["stop_id", "stop_name", "stop_lat", "stop_lon"],
+        dtype={"stop_id": str},
+    )
+    stops.to_sql("stops", db, index=False)
+
     # Which services run on which days.
     calendar = pd.read_csv(gtfs / "calendar.txt", dtype=str)
     calendar.to_sql("calendar", db, index=False)
@@ -136,16 +168,16 @@ def build_schedule_db(gtfs_folder, db_path):
     db.execute("CREATE INDEX by_stop ON stop_times (stop_id, arrival_secs)")
     db.execute("CREATE INDEX by_trip ON stop_times (trip_id, stop_sequence)")
     db.execute("CREATE INDEX trips_by_id ON trips (trip_id)")
+    db.execute("CREATE INDEX stops_by_id ON stops (stop_id)")
     db.commit()
     db.close()
 
     return len(stop_times), len(trips)
 
 
-
-
-
-
+# ---------------------------------------------------------------------------
+# Run everything
+# ---------------------------------------------------------------------------
 
 def main():
     Path(OUTPUT_FOLDER).mkdir(parents=True, exist_ok=True)
@@ -164,7 +196,6 @@ def main():
 
     rows, trips = build_schedule_db(GTFS_FOLDER, DB_PATH)
     print(f"schedule.db written: {rows} stop times, {trips} trips")
-
 
 
 if __name__ == "__main__":
