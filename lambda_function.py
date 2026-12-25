@@ -38,4 +38,13 @@ def lambda_handler(event, context):
     key = now.strftime("raw/%Y/%m/%d/%H%M%S.json")
     s3.put_object(Bucket=BUCKET, Key=key, Body=json.dumps(rows))
 
+    # Also overwrite the "latest" file that the map reads.
+    latest = {"updated_at": int(now.timestamp()), "buses": rows}
+    s3.put_object(
+        Bucket=BUCKET,
+        Key="live/buses.json",
+        Body=json.dumps(latest),
+        ContentType="application/json",
+    )
+
     return {"saved": len(rows), "key": key}
