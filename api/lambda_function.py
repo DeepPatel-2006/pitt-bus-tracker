@@ -1,7 +1,8 @@
 """The public API for the bus map. Each path returns JSON.
 
-GET /buses              every bus's latest position and lateness
-GET /arrivals?stop=ID   the next buses due at a stop, with predicted times
+GET /buses                          every bus's latest position and lateness
+GET /arrivals?stop=ID               the next buses due at a stop
+GET /plan?from=LAT,LON&to=LAT,LON   direct buses between two places
 """
 
 import json
@@ -72,6 +73,42 @@ def arrivals(stop_id):
     })
 
 
+def read_point(text):
+    """Turn "40.44,-79.96" into (40.44, -79.96), or None if it is not valid."""
+    try:
+        lat_text, lon_text = (text or "").split(",")
+        lat, lon = float(lat_text), float(lon_text)
+    except ValueError:
+        return None
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
+    return lat, lon
+
+
+def plan(from_text, to_text):
+    """The reply for GET /plan?from=LAT,LON&to=LAT,LON."""
+    start = read_point(from_text)
+    end = read_point(to_text)
+    if start is None or end is None:
+        return respond(400, {
+            "error": "give two points, for example "
+                     "/plan?from=40.4372,-79.9628&to=40.4406,-79.9357"
+        })
+
+    database = get_db()
+    from_stops = schedule.nearby_stops(database, start[0], start[1])
+    to_stops = schedule.nearby_stops(database, end[0], end[1])
+
+    state = json.loads(read_text(STATE_KEY))
+    now = time.time()
+    return respond(200, {
+        "as_of": int(now),
+        "from_stops": from_stops,
+        "to_stops": to_stops,
+        "options": schedule.direct_trips(database, from_stops, to_stops, now, state),
+    })
+
+
 def lambda_handler(event, context):
     path = event.get("rawPath", "/")
     query = event.get("queryStringParameters") or {}
@@ -81,5 +118,8 @@ def lambda_handler(event, context):
 
     if path == "/arrivals":
         return arrivals(query.get("stop"))
+
+    if path == "/plan":
+        return plan(query.get("from"), query.get("to"))
 
     return respond(404, {"error": "not found"})
