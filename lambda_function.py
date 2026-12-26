@@ -5,6 +5,7 @@
 3. Overwrites live/buses.json, the file the map reads.
 """
 
+import gzip
 import json
 import os
 import tempfile
@@ -17,6 +18,7 @@ from google.transit import gtfs_realtime_pb2
 import tracker
 
 URL = "https://truetime.portauthority.org/gtfsrt-bus/vehicles"
+PREDICTIONS_URL = "https://truetime.portauthority.org/gtfsrt-bus/trips"
 BUCKET = "pitt-bus-data-deep-2026"
 
 DB_KEY = "static/schedule.db"               # the timetable, uploaded by you
@@ -106,6 +108,42 @@ def add_lateness(rows):
     return tracked
 
 
+def save_predictions(now):
+    """Download PRT's predicted arrival times and save them, compressed.
+
+    Each prediction is stored as [trip_id, stop_sequence, stop_id,
+    predicted arrival (Unix time)]. Returns how many were saved.
+    """
+    response = requests.get(PREDICTIONS_URL, timeout=10)
+    response.raise_for_status()
+
+    feed = gtfs_realtime_pb2.FeedMessage()
+    feed.ParseFromString(response.content)
+
+    predictions = []
+    for entity in feed.entity:
+        if not entity.HasField("trip_update"):
+            continue
+        trip_id = entity.trip_update.trip.trip_id
+        for update in entity.trip_update.stop_time_update:
+            if not update.arrival.time:
+                continue                    # no predicted time for this stop
+            predictions.append([
+                trip_id,
+                update.stop_sequence,
+                update.stop_id,
+                update.arrival.time,
+            ])
+
+    body = json.dumps(
+        {"fetched_at": int(now.timestamp()), "predictions": predictions},
+        separators=(",", ":"),
+    )
+    key = now.strftime("predictions/%Y/%m/%d/%H%M%S.json.gz")
+    s3.put_object(Bucket=BUCKET, Key=key, Body=gzip.compress(body.encode("utf-8")))
+    return len(predictions)
+
+
 def lambda_handler(event, context):
     rows = fetch_buses()
 
@@ -132,4 +170,17 @@ def lambda_handler(event, context):
         ContentType="application/json",
     )
 
-    return {"saved": len(rows), "key": key, "with_lateness": tracked}
+    # 4. Save PRT's own predictions. Done last, and allowed to fail, so it
+    #    can never hold up the snapshot or the map.
+    predictions = 0
+    try:
+        predictions = save_predictions(now)
+    except Exception as error:
+        print("Saving predictions failed:", repr(error))
+
+    return {
+        "saved": len(rows),
+        "key": key,
+        "with_lateness": tracked,
+        "predictions": predictions,
+    }
