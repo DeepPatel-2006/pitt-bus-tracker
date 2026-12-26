@@ -44,13 +44,111 @@
     }
     #legend span:first-child { margin-left: 0; }
 
+    /* E3: the stop search box, top-left, beside the zoom buttons. */
+    #search {
+      position: absolute;
+      top: 10px;
+      left: 54px;
+      z-index: 1001;
+      width: min(300px, calc(100vw - 64px));
+    }
+    #stop-search {
+      box-sizing: border-box;
+      width: 100%;
+      padding: 7px 9px;
+      font-size: 14px;
+      border: 1px solid #888;
+      border-radius: 4px;
+      background: #fff;
+    }
+    #search-results {
+      margin: 2px 0 0;
+      padding: 0;
+      list-style: none;
+      border-radius: 4px;
+      background: #fff;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+    }
+    #search-results li {
+      padding: 7px 9px;
+      font-size: 13px;
+      border-bottom: 1px solid #eee;
+      cursor: pointer;
+    }
+    #search-results li:hover, #search-results li:focus { background: #eef4fb; }
+    #search-results small { color: #777; }
+
+    /* E3: the panel listing a stop's next buses. */
+    #arrivals-panel {
+      position: absolute;
+      top: 54px;
+      left: 10px;
+      z-index: 1000;
+      box-sizing: border-box;
+      width: min(340px, calc(100vw - 20px));
+      max-height: calc(100% - 130px);
+      overflow-y: auto;
+      padding: 10px 12px;
+      border: 1px solid #888;
+      border-radius: 6px;
+      background: #fff;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+    }
+    #arrivals-panel[hidden] { display: none; }
+    #panel-header { display: flex; align-items: start; gap: 8px; }
+    #panel-title { flex: 1; margin: 0; font-size: 15px; }
+    #panel-close {
+      padding: 2px 8px;
+      font-size: 16px;
+      border: 1px solid #aaa;
+      border-radius: 4px;
+      background: #f5f5f5;
+      cursor: pointer;
+    }
+    #panel-note { margin: 4px 0 8px; font-size: 12px; color: #666; }
+    .arrival {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 7px 0;
+      border-top: 1px solid #eee;
+    }
+    .arrival-route {
+      flex: none;
+      min-width: 38px;
+      padding: 3px 4px;
+      border-radius: 4px;
+      color: #fff;
+      font-size: 13px;
+      font-weight: bold;
+      text-align: center;
+    }
+    .arrival-main { flex: 1; min-width: 0; font-size: 13px; }
+    .arrival-main small { display: block; color: #666; }
+    .arrival-when { flex: none; text-align: right; font-size: 12px; color: #444; }
+    .arrival-when strong { display: block; font-size: 16px; color: #000; }
+    .late { color: #d7191c; }
+    .early { color: #2b83ba; }
+
+    /* On a phone, the panel sits along the bottom and covers the key. */
+    @media (max-width: 600px) {
+      #arrivals-panel {
+        top: auto;
+        bottom: 0;
+        left: 0;
+        width: 100%;
+        max-height: 45%;
+        border-radius: 10px 10px 0 0;
+      }
+    }
+
     /* The route picker floats over the top-right corner of the map. */
     #route-picker {
       position: absolute;
       top: 10px;
       right: 10px;
       z-index: 1000;              /* above the map */
-      max-width: 60vw;
+      max-width: min(240px, 40vw);
       padding: 6px 8px;
       font-size: 14px;
       border: 1px solid #888;
@@ -61,6 +159,21 @@
 </head>
 <body>
   <div id="map"></div>
+
+  <div id="search">
+    <input id="stop-search" type="search" placeholder="Search for a stop"
+           aria-label="Search for a stop" autocomplete="off">
+    <ul id="search-results"></ul>
+  </div>
+
+  <div id="arrivals-panel" hidden>
+    <div id="panel-header">
+      <h2 id="panel-title"></h2>
+      <button id="panel-close" aria-label="Close">&times;</button>
+    </div>
+    <p id="panel-note"></p>
+    <div id="panel-body"></div>
+  </div>
 
   <div id="legend">
     <span style="background: #1a9641"></span>On time
@@ -301,15 +414,13 @@
     // Stops are shown only when zoomed in, so the map is not buried in dots.
     const STOPS_MIN_ZOOM = 15;
     const stopsLayer = L.layerGroup();
+    let allStops = [];              // every stop, for the search box
 
     fetch("data/stops.json")
       .then((response) => response.json())
       .then((stops) => {
+        allStops = stops;
         for (const stop of stops) {
-          // Build the label as plain text, never as HTML.
-          const label = document.createElement("div");
-          label.textContent = stop.name;
-
           L.circleMarker([stop.lat, stop.lon], {
             renderer: canvas,
             radius: 5,
@@ -317,7 +428,9 @@
             weight: 1,
             fillColor: "#ffffff",
             fillOpacity: 1,
-          }).bindPopup(label).addTo(stopsLayer);
+          })
+            .on("click", () => selectStop(stop, false))   // E3: tap a stop
+            .addTo(stopsLayer);
         }
         showOrHideStops();
       });
@@ -330,6 +443,211 @@
       }
     }
     map.on("zoomend", showOrHideStops);
+
+    // -----------------------------------------------------------------------
+    // E3: next buses at a stop, opened by tapping a stop or searching for it
+    // -----------------------------------------------------------------------
+
+    const ARRIVALS_REFRESH_MS = 30000;
+    const MAX_SEARCH_RESULTS = 8;
+    const MAX_ARRIVALS_SHOWN = 12;
+
+    const searchInput = document.getElementById("stop-search");
+    const searchResults = document.getElementById("search-results");
+    const panel = document.getElementById("arrivals-panel");
+    const panelTitle = document.getElementById("panel-title");
+    const panelNote = document.getElementById("panel-note");
+    const panelBody = document.getElementById("panel-body");
+
+    let selectedStop = null;        // the stop whose arrivals are showing
+    let selectedRing = null;        // the highlight drawn around it
+    let arrivalsTimer = null;       // repeats the arrivals request
+
+    // A small helper: make an element with some text in it. Text is always
+    // set with textContent, so data is never treated as HTML.
+    function element(tag, text, className) {
+      const made = document.createElement(tag);
+      if (text !== undefined) {
+        made.textContent = text;
+      }
+      if (className) {
+        made.className = className;
+      }
+      return made;
+    }
+
+    // A clock time such as "6:53 PM" from a Unix timestamp.
+    function clockTime(unixTime) {
+      return new Date(unixTime * 1000).toLocaleTimeString([], {
+        hour: "numeric",
+        minute: "2-digit",
+      });
+    }
+
+    // Choose a stop: highlight it, open the panel and load its buses.
+    function selectStop(stop, moveMap) {
+      selectedStop = stop;
+
+      if (selectedRing) {
+        selectedRing.remove();
+      }
+      selectedRing = L.circleMarker([stop.lat, stop.lon], {
+        radius: 11,
+        color: "#e67e22",
+        weight: 3,
+        fill: false,
+        interactive: false,
+      }).addTo(map);
+
+      if (moveMap) {
+        map.setView([stop.lat, stop.lon], Math.max(map.getZoom(), 17));
+      }
+
+      panelTitle.textContent = stop.name;
+      panelNote.textContent = "Loading...";
+      panelBody.replaceChildren();
+      panel.hidden = false;
+
+      clearInterval(arrivalsTimer);
+      loadArrivals();
+      arrivalsTimer = setInterval(loadArrivals, ARRIVALS_REFRESH_MS);
+    }
+
+    function closePanel() {
+      clearInterval(arrivalsTimer);
+      selectedStop = null;
+      if (selectedRing) {
+        selectedRing.remove();
+        selectedRing = null;
+      }
+      panel.hidden = true;
+    }
+    document.getElementById("panel-close").addEventListener("click", closePanel);
+
+    // Ask the API for the selected stop's next buses.
+    function loadArrivals() {
+      const stop = selectedStop;
+      fetch(API_URL + "/arrivals?stop=" + encodeURIComponent(stop.id), { cache: "no-store" })
+        .then((response) => response.json())
+        .then((reply) => {
+          if (selectedStop !== stop) {
+            return;                 // the user picked another stop meanwhile
+          }
+          showArrivals(reply);
+        })
+        .catch((error) => {
+          console.error("Could not load arrivals:", error);
+          if (selectedStop === stop) {
+            panelNote.textContent = "Could not load arrivals. Trying again shortly.";
+          }
+        });
+    }
+
+    // One row of the panel: route, destination, and when it is due.
+    function arrivalRow(arrival) {
+      const row = element("div", undefined, "arrival");
+
+      const route = element("span", arrival.route_id, "arrival-route");
+      route.style.background = routeColor(routes.find((r) => r.id === arrival.route_id));
+      row.appendChild(route);
+
+      const main = element("div", "to " + arrival.headsign, "arrival-main");
+      let detail = "Scheduled " + clockTime(arrival.scheduled_at);
+      let detailClass = "";
+      if (arrival.live) {
+        const minutes = Math.round(Math.abs(arrival.late_min));
+        if (minutes === 0) {
+          detail += ", on time";
+        } else if (arrival.late_min > 0) {
+          detail += ", " + minutes + " min late";
+          detailClass = "late";
+        } else {
+          detail += ", " + minutes + " min early";
+          detailClass = "early";
+        }
+      } else {
+        detail += " (not yet tracked)";
+      }
+      main.appendChild(element("small", detail, detailClass));
+      row.appendChild(main);
+
+      const when = element("div", undefined, "arrival-when");
+      when.appendChild(element("strong", arrival.minutes_away === 0 ? "Due" : arrival.minutes_away + " min"));
+      when.appendChild(document.createTextNode(clockTime(arrival.predicted_at)));
+      row.appendChild(when);
+
+      return row;
+    }
+
+    // Fill the panel from the API's reply.
+    function showArrivals(reply) {
+      panelBody.replaceChildren();
+      if (!reply.arrivals) {
+        panelNote.textContent = "Could not load arrivals for this stop.";
+        return;
+      }
+      if (reply.arrivals.length === 0) {
+        panelNote.textContent = "No buses due in the next hour.";
+        return;
+      }
+      panelNote.textContent =
+        "Next buses, as of " + clockTime(reply.as_of) + ". Updates every 30 seconds.";
+      for (const arrival of reply.arrivals.slice(0, MAX_ARRIVALS_SHOWN)) {
+        panelBody.appendChild(arrivalRow(arrival));
+      }
+    }
+
+    // --- Search -------------------------------------------------------------
+
+    // Stops whose name contains every word typed, in any order.
+    function matchingStops(text) {
+      const words = text.toLowerCase().split(/\s+/).filter((word) => word.length > 0);
+      if (words.length === 0) {
+        return [];
+      }
+      const found = [];
+      for (const stop of allStops) {
+        const name = stop.name.toLowerCase();
+        if (words.every((word) => name.includes(word))) {
+          found.push(stop);
+          if (found.length === MAX_SEARCH_RESULTS) {
+            break;
+          }
+        }
+      }
+      return found;
+    }
+
+    function showSearchResults() {
+      searchResults.replaceChildren();
+      for (const stop of matchingStops(searchInput.value)) {
+        const item = element("li", stop.name + " ");
+        item.tabIndex = 0;
+        // Two stops can share a name (one on each side of the street), so
+        // show the stop number as well.
+        item.appendChild(element("small", "stop " + stop.id));
+        const choose = () => {
+          searchResults.replaceChildren();
+          searchInput.value = stop.name;
+          selectStop(stop, true);
+        };
+        item.addEventListener("click", choose);
+        item.addEventListener("keydown", (event) => {
+          if (event.key === "Enter") {
+            choose();
+          }
+        });
+        searchResults.appendChild(item);
+      }
+    }
+    searchInput.addEventListener("input", showSearchResults);
+
+    // Pressing Enter in the box picks the first match.
+    searchInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && searchResults.firstChild) {
+        searchResults.firstChild.click();
+      }
+    });
   </script>
 </body>
 </html>
